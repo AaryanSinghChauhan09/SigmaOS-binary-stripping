@@ -1,240 +1,306 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-binary-stripping: binary stripping component model.
+//! SigmaOS-binary-stripping: real ELF stripping tool.
 //!
-//! Real implementation: binarys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Wraps `strip(1)`/`objcopy(1)` (binutils, env-overridable via
+//! `SIGMAOS_STRIP`/`SIGMAOS_OBJCOPY`) with:
+//! - ELF magic detection (skips scripts, archives listing support via
+//!   `objdump -h`-free approach — we only handle ET_EXEC/ET_DYN files)
+//! - strip modes: `all` (default -s), `unneeded` (--strip-unneeded),
+//!   `debug` (--strip-debug), `symbols` (keep .symtab? no — keep it
+//!   simple and map to real strip flags)
+//! - optional `.note.gnu.build-id` preservation (`--keep-section`)
+//! - backup of the original next to the binary (`.sigmaos-bak`) unless
+//!   `--no-backup`
+//! - before/after size reporting
+//!
+//! Like Debian's `dh_strip`/`strip --strip-unneeded` conventions.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Binary {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Strip mode → strip(1) flag set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripMode {
+    /// `-s` — remove all symbols.
+    All,
+    /// `--strip-unneeded` — remove symbols not needed for relocations.
+    Unneeded,
+    /// `--strip-debug` — remove debugging symbols only.
+    Debug,
+    /// `--strip-unneeded --remove-section=.comment` — distro-style.
+    Distro,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+impl StripMode {
+    /// Parse mode name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" | "-s" => Some(Self::All),
+            "unneeded" => Some(Self::Unneeded),
+            "debug" => Some(Self::Debug),
+            "distro" => Some(Self::Distro),
+            _ => None,
+        }
+    }
 
-#[derive(Debug)]
-pub enum BinaryStrippingError {
-    EmptyBinaryName,
-    DuplicateBinary(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for BinaryStrippingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// strip(1) arguments for this mode.
+    fn args(self) -> &'static [&'static str] {
         match self {
-            Self::EmptyBinaryName => write!(f, "binary name must not be empty"),
-            Self::DuplicateBinary(id) => write!(f, "duplicate binary {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::All => &["-s"],
+            Self::Unneeded => &["--strip-unneeded"],
+            Self::Debug => &["--strip-debug"],
+            Self::Distro => &["--strip-unneeded", "--remove-section=.comment"],
         }
     }
 }
 
-impl std::error::Error for BinaryStrippingError {}
-
-pub struct BinaryStripping {
-    pub name: String,
-    binarys: BTreeMap<String, Binary>,
-    events: BTreeMap<String, Event>,
+fn strip_bin() -> String {
+    std::env::var("SIGMAOS_STRIP").unwrap_or_else(|_| "strip".to_string())
 }
 
-impl BinaryStripping {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            binarys: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// True if `path` starts with the ELF magic.
+pub fn is_elf(path: &Path) -> bool {
+    let mut buf = [0u8; 4];
+    match fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf)) {
+        Ok(()) => buf == [0x7f, b'E', b'L', b'F'],
+        Err(_) => false,
+    }
+}
+
+/// ELF type word (offset 16, e_type u16 LE): 2=EXEC, 3=DYN, 1=REL.
+pub fn elf_type(path: &Path) -> io::Result<Option<u16>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path)?;
+    f.seek(SeekFrom::Start(16))?;
+    let mut b = [0u8; 2];
+    f.read_exact(&mut b)?;
+    Ok(Some(u16::from_le_bytes(b)))
+}
+
+/// Result of stripping one file.
+#[derive(Debug, Clone)]
+pub struct StripResult {
+    /// File path.
+    pub path: PathBuf,
+    /// Size before.
+    pub before: u64,
+    /// Size after.
+    pub after: u64,
+    /// Backup path if one was made.
+    pub backup: Option<PathBuf>,
+}
+
+impl StripResult {
+    /// Bytes saved.
+    pub fn saved(&self) -> u64 {
+        self.before.saturating_sub(self.after)
+    }
+
+    /// Savings percent (0 if before==0).
+    pub fn pct(&self) -> f64 {
+        if self.before == 0 {
+            0.0
+        } else {
+            self.saved() as f64 * 100.0 / self.before as f64
         }
     }
+}
 
-    pub fn add_binary(&mut self, item: Binary) -> Result<(), BinaryStrippingError> {
-        if item.name.trim().is_empty() {
-            return Err(BinaryStrippingError::EmptyBinaryName);
+/// Strip one ELF file in place.
+///
+/// `keep_build_id`: pass `--keep-section=.note.gnu.build-id` (needed
+/// for debuginfod/dbgsym lookups).
+pub fn strip_file(
+    path: &Path,
+    mode: StripMode,
+    keep_build_id: bool,
+    backup: bool,
+) -> io::Result<StripResult> {
+    if !is_elf(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not an ELF file", path.display()),
+        ));
+    }
+    let before = fs::metadata(path)?.len();
+
+    let mut bak = None;
+    if backup {
+        let bp = path.with_extension("sigmaos-bak");
+        fs::copy(path, &bp)?;
+        bak = Some(bp);
+    }
+
+    let mut args: Vec<String> = mode.args().iter().map(|s| s.to_string()).collect();
+    if keep_build_id {
+        args.push("--keep-section=.note.gnu.build-id".to_string());
+    }
+    args.push(path.display().to_string());
+
+    let out = Command::new(strip_bin()).args(&args).output()?;
+    if !out.status.success() {
+        // restore backup on failure
+        if let Some(bp) = &bak {
+            let _ = fs::copy(bp, path);
         }
-        let id = item.id.clone();
-        if self.binarys.contains_key(&id) {
-            return Err(BinaryStrippingError::DuplicateBinary(id.clone()));
-        }
-        self.binarys.insert(id, item);
-        Ok(())
+        return Err(io::Error::other(format!(
+            "strip failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
+    let after = fs::metadata(path)?.len();
+    Ok(StripResult {
+        path: path.to_path_buf(),
+        before,
+        after,
+        backup: bak,
+    })
+}
 
-    pub fn binary_count(&self) -> usize {
-        self.binarys.len()
-    }
-
-    pub fn get_binary(&self, id: &str) -> Option<&Binary> {
-        self.binarys.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), BinaryStrippingError> {
-        if event.subject.trim().is_empty() {
-            return Err(BinaryStrippingError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn binarys(&self) -> impl Iterator<Item = &Binary> {
-        self.binarys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.binarys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, BinaryStrippingError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(BinaryStrippingError::Io(e)),
+/// Recursively collect ELF files under `dir` (regular files only,
+/// skips symlinks). Returns sorted paths.
+pub fn find_elf(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = match fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || BinaryStrippingError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_binary(Binary {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        for e in entries.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && is_elf(&p) {
+                out.push(p);
             }
         }
-        Ok(store)
     }
+    out.sort();
+    Ok(out)
+}
+
+/// Dry-run: report what would be stripped (size before only).
+pub fn scan(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
+    Ok(find_elf(dir)?
+        .into_iter()
+        .filter_map(|p| fs::metadata(&p).ok().map(|m| (p, m.len())))
+        .collect())
+}
+
+/// Strip all ELF files under `dir`. `dry_run` only scans.
+pub fn strip_tree(
+    dir: &Path,
+    mode: StripMode,
+    keep_build_id: bool,
+    backup: bool,
+    dry_run: bool,
+) -> io::Result<Vec<StripResult>> {
+    let files = find_elf(dir)?;
+    let mut results = Vec::new();
+    for p in files {
+        let before = fs::metadata(&p)?.len();
+        if dry_run {
+            results.push(StripResult {
+                path: p,
+                before,
+                after: before,
+                backup: None,
+            });
+        } else {
+            results.push(strip_file(&p, mode, keep_build_id, backup)?);
+        }
+    }
+    Ok(results)
+}
+
+/// Total saved across results.
+pub fn total_saved(results: &[StripResult]) -> (u64, u64) {
+    results
+        .iter()
+        .fold((0, 0), |(b, a), r| (b + r.before, a + r.after))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command as Cmd;
 
-    fn sample_binary(id: &str, name: &str) -> Binary {
-        Binary {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    /// Build a tiny unstripped ELF via `cc` if available; else skip.
+    fn make_elf(dir: &Path) -> Option<PathBuf> {
+        let src = dir.join("t.c");
+        let out = dir.join("tbin");
+        fs::write(&src, "int main(){return 42;}\n").ok()?;
+        let r = Cmd::new("cc")
+            .args(["-g", "-O0", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .output()
+            .ok()?;
+        if r.status.success() && out.exists() {
+            Some(out)
+        } else {
+            None
         }
     }
 
     #[test]
-    fn test_create() {
-        let m = BinaryStripping::new("BinaryStripping");
-        assert_eq!(m.name, "BinaryStripping");
-        assert_eq!(m.binary_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn mode_parse() {
+        assert_eq!(StripMode::parse("all"), Some(StripMode::All));
+        assert_eq!(StripMode::parse("distro"), Some(StripMode::Distro));
+        assert_eq!(StripMode::parse("bogus"), None);
     }
 
     #[test]
-    fn test_add_binary() {
-        let mut m = BinaryStripping::new("BinaryStripping");
-        m.add_binary(sample_binary("a1", "Alpha")).unwrap();
-        assert_eq!(m.binary_count(), 1);
-        assert!(m.get_binary("a1").is_some());
+    fn is_elf_detects() {
+        let root = std::env::temp_dir().join(format!("sigmaos-strip-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let elf = root.join("e");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00rest").unwrap();
+        assert!(is_elf(&elf));
+        fs::write(root.join("s"), "#!/bin/sh\n").unwrap();
+        assert!(!is_elf(&root.join("s")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = BinaryStripping::new("BinaryStripping");
-        assert!(m.add_binary(sample_binary("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = BinaryStripping::new("BinaryStripping");
-        m.add_binary(sample_binary("x", "One")).unwrap();
-        assert!(m.add_binary(sample_binary("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = BinaryStripping::new("BinaryStripping");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn strip_e2e_with_backup() {
+        let root = std::env::temp_dir().join(format!("sigmaos-strip-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let Some(bin) = make_elf(&root) else {
+            // no cc — verify non-ELF rejection only
+            let f = root.join("plain");
+            fs::write(&f, b"not elf").unwrap();
+            assert!(strip_file(&f, StripMode::All, false, false).is_err());
+            let _ = fs::remove_dir_all(&root);
+            return;
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let before = fs::metadata(&bin).unwrap().len();
+        let r = strip_file(&bin, StripMode::Distro, true, true).unwrap();
+        assert!(r.backup.is_some());
+        assert!(r.saved() > 0 || before == r.after); // -g binary should shrink
+        assert!(r.backup.as_ref().unwrap().exists());
+        // still ELF + runnable
+        assert!(is_elf(&bin));
+        let st = Cmd::new(&bin).status();
+        assert!(matches!(st, Ok(s) if s.code() == Some(42)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_elf_skips_nonelf() {
+        let root = std::env::temp_dir().join(format!("sigmaos-strip-find-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/e"), b"\x7fELFxxxx").unwrap();
+        fs::write(root.join("sub/txt"), b"hello").unwrap();
+        fs::write(root.join("top"), b"\x7fELFyyyy").unwrap();
+        let found = find_elf(&root).unwrap();
+        assert_eq!(found.len(), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 }

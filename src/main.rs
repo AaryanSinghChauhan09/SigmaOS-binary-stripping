@@ -1,164 +1,145 @@
-//! SigmaOS-binary-stripping — CLI over the persistent binary store.
+//! SigmaOS-binary-stripping — CLI over real strip(1).
 //!
 //! Commands:
-//!   binary add <id> <name> [kind] [detail]
-//!   binary list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   strip <file|dir> [--mode MODE] [--keep-build-id] [--no-backup] [--dry-run]
+//!   scan <dir>                          list ELF files + sizes
+//!   restore <file>                      restore .sigmaos-bak backup
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_BINARY_STRIPPING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/binary-stripping.db`.
+//! Modes: all (default), unneeded, debug, distro.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use binary_stripping::{Binary, BinaryStripping, Event};
+use binary_stripping::{scan, strip_file, strip_tree, StripMode};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-binary-stripping: {msg}");
-    ExitCode::FAILURE
+    eprintln!("sigmaos-strip: {msg}");
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
+fn usage() -> ExitCode {
     eprintln!(
-        "usage: sigmaos-binary-stripping [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 binary add <id> <name> [kind] [detail]\n\
-         \x20 binary list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+        "usage: sigmaos-strip <strip|scan|restore> ...\n\
+         \x20 strip <path> [--mode all|unneeded|debug|distro] [--keep-build-id] [--no-backup] [--dry-run]\n\
+         \x20 scan <dir>\n\
+         \x20 restore <file>"
     );
-    std::process::exit(2);
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_BINARY_STRIPPING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/binary-stripping.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/binary-stripping.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("binary-stripping.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .or_else(|| {
+            args.iter()
+                .find_map(|a| a.strip_prefix(&format!("{name}=")).map(|v| v.to_string()))
+        })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match BinaryStripping::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "binary" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_binary(Binary {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "strip" => {
+            let Some(target) = args.get(1) else {
+                return usage();
+            };
+            let mode = flag_value(&args, "--mode")
+                .and_then(|m| StripMode::parse(&m))
+                .unwrap_or(StripMode::Distro);
+            let keep_build_id = has_flag(&args, "--keep-build-id");
+            let backup = !has_flag(&args, "--no-backup");
+            let dry_run = has_flag(&args, "--dry-run");
+            let path = PathBuf::from(target);
+            if !path.exists() {
+                return fail(format!("{target}: no such file or directory"));
+            }
+            if path.is_dir() {
+                match strip_tree(&path, mode, keep_build_id, backup, dry_run) {
+                    Ok(results) => {
+                        let (before, after) = binary_stripping::total_saved(&results);
+                        for r in &results {
+                            println!(
+                                "{}\t{} -> {} B (saved {} B, {:.1}%)",
+                                r.path.display(),
+                                r.before,
+                                r.after,
+                                r.saved(),
+                                r.pct()
+                            );
+                        }
+                        println!("total: {} files, {before} -> {after} B", results.len());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(format!("strip failed: {e}")),
+                }
+            } else if dry_run {
+                match std::fs::metadata(&path) {
+                    Ok(m) => {
+                        println!("{}\t{} B (dry-run)", path.display(), m.len());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(format!("stat failed: {e}")),
+                }
+            } else {
+                match strip_file(&path, mode, keep_build_id, backup) {
+                    Ok(r) => {
+                        println!(
+                            "{}: {} -> {} B (saved {} B, {:.1}%)",
+                            r.path.display(),
+                            r.before,
+                            r.after,
+                            r.saved(),
+                            r.pct()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(format!("strip failed: {e}")),
                 }
             }
-            Some("list") => {
-                for it in store.binarys() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "scan" => {
+            let Some(dir) = args.get(1) else {
+                return usage();
+            };
+            match scan(Path::new(dir)) {
+                Ok(files) => {
+                    let mut total = 0u64;
+                    for (p, size) in &files {
+                        println!("{}\t{}", p.display(), size);
+                        total += size;
+                    }
+                    println!("total: {} ELF files, {total} bytes", files.len());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("scan failed: {e}")),
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "restore" => {
+            let Some(file) = args.get(1) else {
+                return usage();
+            };
+            let p = Path::new(file);
+            let bak = p.with_extension("sigmaos-bak");
+            if !bak.exists() {
+                return fail(format!("no backup at {}", bak.display()));
+            }
+            match std::fs::copy(&bak, p) {
+                Ok(_) => {
+                    println!("restored {}", p.display());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(format!("restore failed: {e}")),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("binarys: {}", store.binary_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
