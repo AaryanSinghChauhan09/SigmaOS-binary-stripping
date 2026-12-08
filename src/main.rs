@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-binary-stripping — CLI over real strip(1).
 //!
 //! Commands:
