@@ -1,6 +1,6 @@
 ---
 name: sigmaos-binary-stripping-maintenance
-description: Maintain SigmaOS-binary-stripping (system): Binary Stripping
+description: "Maintain SigmaOS-binary-stripping (system): Binary Stripping"
 ---
 
 # SigmaOS-binary-stripping Maintenance & Parity Skill
