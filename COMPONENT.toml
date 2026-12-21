@@ -7,7 +7,7 @@ description = "Binary Stripping"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-binary-stripping"]
 depends_on = []
 
 [maturity]
