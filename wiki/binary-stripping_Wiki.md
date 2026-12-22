@@ -4,7 +4,7 @@ Binary Stripping
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-binary-stripping`
 - **Maturity:** Implemented
 - **Language:** rust
 
