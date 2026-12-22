@@ -1,6 +1,6 @@
 # SigmaOS-binary-stripping Component Wiki
 
-Binary Stripping
+Real ELF stripping tool.
 
 ## Component contract
 

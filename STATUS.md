@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Binary Stripping
+- **Description:** Real ELF stripping tool.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-binary-stripping` · Version `0.1.0` · Kind `development` · Category `Development`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

@@ -1,6 +1,6 @@
 # SigmaOS-binary-stripping
 
-- **Description:** Binary Stripping
+- **Description:** Real ELF stripping tool.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~453 non-empty LOC
 - **Tests:** `tests/` present

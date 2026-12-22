@@ -1,10 +1,10 @@
 # SigmaOS-binary-stripping
 
-Binary Stripping
+Real ELF stripping tool.
 
 ## Overview
 
-`SigmaOS-binary-stripping` — Binary Stripping. It follows the fleet-wide
+`SigmaOS-binary-stripping` — Real ELF stripping tool.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
